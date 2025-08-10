@@ -1,0 +1,37 @@
+name: Provision Fly Postgres (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      appName:
+        description: "Web app name (Fly)"
+        required: true
+      pgName:
+        description: "Postgres app name (Fly)"
+        required: true
+      region:
+        description: "Primary region (e.g., syd)"
+        required: true
+      tier:
+        description: "prod or preview"
+        required: true
+        default: "prod"
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Ensure Postgres
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          PG_APP_NAME: ${{ github.event.inputs.pgName }}
+          PRIMARY_REGION: ${{ github.event.inputs.region }}
+        run: bash scripts/fly-db-ensure.sh "$PG_APP_NAME" "$PRIMARY_REGION" "${{ github.event.inputs.tier }}"
+      - name: Attach DB to Web
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          APP: ${{ github.event.inputs.appName }}
+          PG_APP_NAME: ${{ github.event.inputs.pgName }}
+        run: flyctl pg attach --app "$APP" --postgres-app "$PG_APP_NAME" --database-name appdb -y || true

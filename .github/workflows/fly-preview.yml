@@ -1,0 +1,127 @@
+name: Preview App (Fly)
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+  pull_request_target:
+    types: [closed]
+
+env:
+  FLY_PRIMARY_REGION: syd
+  FLY_REGIONS: syd,hkg,sin
+
+jobs:
+  upsert:
+    if: github.event.action != 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Set names
+        id: names
+        run: |
+          echo "APP=${{ github.event.repository.name }}-pr-${{ github.event.number }}-web" >> $GITHUB_OUTPUT
+          echo "WORKER=${{ github.event.repository.name }}-pr-${{ github.event.number }}-worker" >> $GITHUB_OUTPUT
+          echo "PG=${{ github.event.repository.name }}-pr-${{ github.event.number }}-pg" >> $GITHUB_OUTPUT
+
+      - name: Sync secrets (preview)
+        env:
+          MX_API: ${{ secrets.MX_API }}
+          MX_TOKEN: ${{ secrets.MX_TOKEN }}
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: bash scripts/sync-secrets.sh
+
+      - name: Ensure preview Postgres
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          PG_APP_NAME: ${{ steps.names.outputs.PG }}
+          PRIMARY_REGION: ${{ env.FLY_PRIMARY_REGION }}
+        run: bash scripts/fly-db-ensure.sh "$PG_APP_NAME" "$PRIMARY_REGION" "preview"
+
+      - name: Deploy preview Web
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          PREVIEW_APP: ${{ steps.names.outputs.APP }}
+        run: |
+          flyctl deploy -c infra/fly/fly.toml                     --app "$PREVIEW_APP"                     --remote-only --strategy rolling
+
+      - name: Attach DB to Web
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          PREVIEW_APP: ${{ steps.names.outputs.APP }}
+          PG_APP_NAME: ${{ steps.names.outputs.PG }}
+        run: flyctl pg attach --app "$PREVIEW_APP" --postgres-app "$PG_APP_NAME" --database-name appdb -y || true
+
+      - name: Deploy preview Worker
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+          PREVIEW_WORKER: ${{ steps.names.outputs.WORKER }}
+        run: |
+          flyctl deploy -c infra/fly/fly.worker.toml                     --app "$PREVIEW_WORKER"                     --remote-only --strategy rolling
+
+      - name: Comment preview URLs on PR
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const app = `${{ steps.names.outputs.APP }}`;
+            const worker = `${{ steps.names.outputs.WORKER }}`;
+            const pg = `${{ steps.names.outputs.PG }}`;
+            const url = `https://${app}.fly.dev`;
+            const body = [
+              `🚀 **Preview is live!**`,
+              ``,
+              `- Web: ${url}`,
+              `- Worker: \`${worker}\``,
+              `- Postgres: \`${pg}\``,
+              ``,
+              `> Auto-created for PR #${{ github.event.number }}. It will be destroyed when the PR is closed.`
+            ].join("\n");
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
+
+  teardown:
+    if: github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      deployments: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Set names
+        id: names
+        run: |
+          echo "APP=${{ github.event.repository.name }}-pr-${{ github.event.number }}-web" >> $GITHUB_OUTPUT
+          echo "WORKER=${{ github.event.repository.name }}-pr-${{ github.event.number }}-worker" >> $GITHUB_OUTPUT
+          echo "PG=${{ github.event.repository.name }}-pr-${{ github.event.number }}-pg" >> $GITHUB_OUTPUT
+      - name: Destroy preview apps (ignore failures)
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
+        run: |
+          flyctl apps destroy "${{ steps.names.outputs.APP }}" -y || true
+          flyctl apps destroy "${{ steps.names.outputs.WORKER }}" -y || true
+          flyctl apps destroy "${{ steps.names.outputs.PG }}" -y || true
+      - name: Comment teardown
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const body = "🧹 Preview environment for this PR has been **destroyed**.";
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
